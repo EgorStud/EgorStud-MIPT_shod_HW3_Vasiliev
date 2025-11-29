@@ -1,0 +1,319 @@
+-- Дедупликация
+-- Проверка контрольных сумм
+select count(*) from product;
+-- 190
+
+create table product_upd as
+select *
+from (
+	select *
+	, row_number() over(partition by product_id order by list_price desc) as rn
+	from product
+) t
+where rn = 1;
+
+-- Проверка контрольных сумм
+select count(*) from product_upd;
+-- 101
+
+
+
+
+-- 1. Вывести распределение (количество) клиентов по сферам деятельности, отсортировав результат по убыванию количества.
+/*
+ * 1. Расчет числа уникальных клиентов по каждой сфере деятельности
+ * 2. Сортировка, вывод указанного результата
+ */
+select
+	job_industry_category
+	, count(distinct customer_id) as cnt
+from customer
+group by job_industry_category
+order by cnt desc;
+
+
+
+
+-- 2. Найти общую сумму дохода (list_price*quantity) по всем подтвержденным заказам за каждый месяц по сферам деятельности клиентов. Отсортировать результат по году, месяцу и сфере деятельности.
+/*
+ * 1. Получение выборки по всем order_items из подтвержденным заказов, обогащенной данными о клиенте и заказе (temp_items_orders_customers)
+ * 2. Получение указанной статистики в разрезе года - месяца - сферы деятельности (select) 
+ */
+with temp_items_orders_customers as (
+	select oi.*
+		, oi.item_list_price_at_sale * oi.quantity as item_income
+		, o.order_date
+		, cs.job_industry_category
+	from order_items oi
+	join (select * from orders where order_status = 'Approved') o on oi.order_id = o.order_id
+	join customer cs on cs.customer_id = o.customer_id
+)
+select
+	date_trunc('year', order_date::date) as year
+	, date_trunc('month', order_date::date) as month
+	, job_industry_category
+	, sum(item_income) as total_income
+from temp_items_orders_customers
+group by date_trunc('year', order_date::date)
+	, date_trunc('month', order_date::date)
+	, job_industry_category
+order by year, month, job_industry_category;
+
+
+
+
+-- 3. Вывести количество уникальных онлайн-заказов для всех брендов в рамках подтвержденных заказов клиентов из сферы IT. Включить бренды, у которых нет онлайн-заказов от IT-клиентов, — для них должно быть указано количество 0.
+/*
+ * 1. Получение выборки подтвержденных онлайн-заказов (temp_orders)
+ * 2. Агрегация по условию
+ */
+with temp_orders as (
+	select * from orders
+	where online_order = true
+		and order_status = 'Approved' 
+)
+select
+	pr.brand
+	, count(distinct case when cs.job_industry_category = 'IT' then o.order_id end) as cnt
+from order_items oi
+	join temp_orders o on oi.order_id = o.order_id
+	join product_upd pr on oi.product_id = pr.product_id
+	join customer cs on o.customer_id = cs.customer_id
+group by pr.brand;
+
+
+
+
+-- 4. Найти по всем клиентам: сумму всех заказов (общего дохода), максимум, минимум и количество заказов, а также среднюю сумму заказа по каждому клиенту. 
+-- Отсортировать результат по убыванию суммы всех заказов и количества заказов. 
+-- Выполнить двумя способами: используя только GROUP BY и используя только оконные функции. Сравнить результат.
+/*
+ * Решение с использованием group by:
+ * 1. Получение выборки по всем order_items, обогащенной информацией о клиенте и величине дохода с каждой позиции (item) в заказе - item_income (temp_items_orders_customers)
+ * 2. Агрегация по ключу клиент - заказ (order): получение величины дохода с каждого заказа (order_income) путем суммирования дохода со всех позиций в заказе (t1)
+ * 3. Агрегация по клиенту: получение указанных статистик в разрезе клиентов (select)
+ */
+with temp_items_orders_customers as (
+	select
+		oi.*
+		, oi.item_list_price_at_sale * oi.quantity as item_income
+		, cs.customer_id
+		, cs.first_name
+		, cs.last_name
+	from order_items oi
+	join orders o on o.order_id = oi.order_id
+	join customer cs on cs.customer_id = o.customer_id
+)
+select
+	customer_id
+	, first_name
+	, last_name
+	, sum(order_income) as total_income
+	, min(order_income) as min_order_income
+	, max(order_income) as max_order_income
+	, count(order_id) as cnt_orders
+	, sum(order_income) / count(order_id) as mean_order_income
+from (
+	select
+		customer_id
+		, first_name
+		, last_name
+		, order_id
+		, sum(item_income) as order_income
+	from temp_items_orders_customers
+	group by customer_id, first_name, last_name, order_id
+) t1
+group by customer_id, first_name, last_name
+order by total_income desc, cnt_orders desc;
+
+
+/*
+ * Решение с использованием оконных функций:
+ * 1. Получение выборки по всем order_items, обогащенной информацией о клиенте и величине дохода с каждой позиции (item) в заказе - item_income (temp_items_orders_customers)
+ * 2. Агрегация по ключу клиент - заказ (order): получение величины дохода с каждого заказа (order_income) путем суммирования дохода со всех позиций в заказе (t1)
+ * 3. Агрегация по клиенту: получение указанных статистик в разрезе клиентов (select)
+ */
+with temp_items_orders_customers as (
+	select
+		oi.*
+		, oi.item_list_price_at_sale * oi.quantity as item_income
+		, cs.customer_id
+		, cs.first_name
+		, cs.last_name
+	from order_items oi
+	join orders o on o.order_id = oi.order_id
+	join customer cs on cs.customer_id = o.customer_id
+)
+select distinct
+	customer_id
+	, first_name
+	, last_name
+	, sum(order_income) over(partition by customer_id) as total_income
+	, min(order_income) over(partition by customer_id) as min_order_income
+	, max(order_income) over(partition by customer_id) as max_order_income
+	, count(order_id) over(partition by customer_id) as cnt_orders
+	, sum(order_income) over(partition by customer_id) / count(order_id) over(partition by customer_id) as mean_order_income
+from (
+	select distinct
+		customer_id
+		, first_name
+		, last_name
+		, order_id
+		, sum(item_income) over(partition by customer_id, first_name, last_name, order_id) as order_income
+	from temp_items_orders_customers
+) t1
+order by total_income desc, cnt_orders desc;
+
+
+
+
+
+-- 5. Найти имена и фамилии клиентов с топ-3 минимальной и топ-3 максимальной суммой транзакций за весь период (учесть клиентов, у которых нет заказов, приняв их сумму транзакций за 0).
+/*
+ * 1. Получение выборки по всем клиентам, обогащенной суммами транзакций по каждому клиенту за весь период (temp_customers)
+ * 2. Получение клиентов с топ-3 минимальной суммой транзакций (первый select, dense_rank проставляется при сортировке по возрастанию)
+ * 3. Получение клиентов с топ-3 максимальной суммой транзакций (второй select, dense_rank проставляется при сортировке по убыванию)
+ * 4. Объединение полученных результатов через union all
+ * !! Пояснение 1:
+ * Выводятся все клиенты с суммой транзакций, входящей в топ-3 минимальных / максимальных
+ * Для того, чтобы ограничить кол-во выводимых клиентов достаточно добавить limit 3 в каждый из подзапросов
+ * !! Пояснение 2:
+ * В выборку клиентов с топ-3 минимальной суммой транзакций попадает множество клиентов с суммой = 0 (клиенты, по которым не было транзакций)
+ * Для того, чтобы исключить их из результата необходим заменить left join на join
+ */
+with temp_customers as (
+	select distinct
+		cs.customer_id
+		, cs.first_name
+		, cs.last_name
+		, sum(case when oi.order_item_id is not null then oi.item_list_price_at_sale * oi.quantity else 0 end) over(partition by cs.customer_id) as total_income
+	from customer cs
+		left join orders o on o.customer_id = cs.customer_id
+		left join order_items oi on oi.order_id = o.order_id
+)
+select
+	customer_id
+	, first_name
+	, last_name
+	, total_income
+from (
+	select
+		*
+		, dense_rank() over(order by total_income) as total_income_rank_min
+	from temp_customers
+) t1
+where total_income_rank_min <= 3
+union all
+select
+	customer_id
+	, first_name
+	, last_name
+	, total_income
+from (
+	select
+		*
+		, dense_rank() over(order by total_income desc) as total_income_rank_max
+	from temp_customers
+) t2
+where total_income_rank_max <= 3;
+
+
+
+
+-- 6. Вывести только вторые транзакции клиентов (если они есть) с помощью оконных функций. Если у клиента меньше двух транзакций, он не должен попасть в результат.
+/*
+ * 1. Получение выборки по всем транзакциям, обогащенной данными о клиенте и порядковым номером транзакции по дате в разрезе клиента (temp_transactions)
+ * 2. Вывод ФИО клиентов и информации по их вторым по счету транзакиям (select)
+ */
+with temp_transactions as (
+	select 
+		cs.customer_id
+		, cs.first_name
+		, cs.last_name
+		, o.*
+		, row_number() over(partition by cs.customer_id order by o.order_date::date) as rn
+	from orders o
+		join customer cs on cs.customer_id = o.customer_id
+)
+select *
+from temp_transactions
+where rn = 2;
+
+
+
+
+-- 7. Вывести имена, фамилии и профессии клиентов, а также длительность максимального интервала (в днях) между двумя последовательными заказами. Исключить клиентов, у которых только один или меньше заказов.
+/*
+ * 1. Получение выборки по всем транзакциям, обогащенной данными о клиенте и датой следующей по порядку (по дате) транзакции в разрезе клиента (temp_transactions)
+ * 2. Получение записей по клиентам с более, чем  одной транзакцией, расчет интервала между транзакциями в днях в разрезе клиентов (t1)
+ * 3. Расчет максимальноого интервала между транзакциями в днях в разрезе клиентов (select), вывод указанного результата
+ * !! Пояснение:
+ * В п.2 берутся только записи, для которых есть последующая (заполнена lead_order_date) - этого достаточно для того, 
+ * чтобы посчитать все интервалы между транзакциями по клиенту
+ */
+with temp_transactions as (
+	select 
+		cs.customer_id
+		, cs.first_name
+		, cs.last_name
+		, cs.job_title
+		, o.order_date::date as order_date
+		, lead(order_date::date) over(partition by cs.customer_id order by o.order_date::date) as lead_order_date
+	from orders o
+		join customer cs on cs.customer_id = o.customer_id
+)
+select
+	customer_id
+	, first_name
+	, last_name
+	, job_title
+	, max(days_interval) as max_days_interval
+from (
+	select
+		*
+		, extract(day from age(lead_order_date::date, order_date::date)) as days_interval
+	from temp_transactions
+	where order_date is not null
+		and lead_order_date is not null
+) t1
+group by customer_id, first_name, last_name, job_title;
+
+
+
+
+-- 8. Найти топ-5 клиентов (по общему доходу) в каждом сегменте благосостояния (wealth_segment). Вывести имя, фамилию, сегмент и общий доход. Если в сегменте менее 5 клиентов, вывести всех.
+/*
+ * 1. Получение выборки с общим доходом по ключу wealth_segment - customer (temp_wealth_segment_customer)
+ * 2. Расчет порядкового номера для полученных записей при сортировке по убыванию общего дохода в разрезе wealth_segment (t1)
+ * 3. Получение топ-5 клиентов по общему доходу по каждому wealth_segment (select)
+ */
+with temp_wealth_segment_customer as (
+	select
+		cs.wealth_segment
+		, cs.customer_id
+		, cs.first_name
+		, cs.last_name
+		, sum(oi.item_list_price_at_sale * oi.quantity) as total_income
+	from order_items oi
+		join orders o on o.order_id = oi.order_id
+		join customer cs on cs.customer_id = o.customer_id
+	group by cs.wealth_segment, cs.customer_id, cs.first_name, cs.last_name
+)
+select
+	wealth_segment
+	, first_name
+	, last_name
+	, total_income
+from (
+	select
+		wealth_segment
+		, first_name
+		, last_name
+		, total_income
+		, row_number() over(partition by wealth_segment order by total_income desc) as rn
+	from temp_wealth_segment_customer
+) t1
+where rn <= 5;
+
+
+
